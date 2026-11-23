@@ -70,15 +70,18 @@ function pedido(id) {
     address: e ? o.ship_street : o.addr_street, number: e ? o.ship_number : o.addr_number, complement: (e ? o.ship_complement : o.addr_complement) || '',
     district: e ? o.ship_district : o.addr_district, city: e ? o.ship_city : o.addr_city, state_abbr: String((e ? o.ship_state : o.addr_state) || '').toUpperCase(), country_id: 'BR' };
   o.qtd = (o.qty_azul || 0) + (o.qty_preta || 0) + (o.qty_outras || 0);
+  o.vol = null; try { o.vol = o.me_volume ? JSON.parse(o.me_volume) : null; } catch (e) { o.vol = null; }   // caixa única escolhida no admin
   return o;
 }
+// Pedido grande enviado numa caixa só (medidas e peso informados no admin): ignora o limite de placas por caixa
+try { if (!db.prepare('PRAGMA table_info(orders)').all().some(c => c.name === 'me_volume')) db.exec('ALTER TABLE orders ADD COLUMN me_volume TEXT'); } catch (e) { console.error('[ME] me_volume:', e.message); }
 const pacotesDe = qtd => Math.max(1, Math.ceil(qtd / Math.max(1, parseInt(embalagem().me_caixa, 10) || 100)));
 function pacoteQtd(qtd) {
   const c = embalagem(), n = Math.ceil(qtd / pacotesDe(qtd));
   const peso = Math.max(0.1, +(num(c.me_peso_base) + num(c.me_peso_placa) * n).toFixed(3));
   return { width: num(c.me_larg), height: num(c.me_alt), length: num(c.me_comp), weight: peso };
 }
-const pacote = o => pacoteQtd(o.qtd);
+const pacote = o => (o.vol ? { width: o.vol.larg, height: o.vol.alt, length: o.vol.comp, weight: o.vol.peso } : pacoteQtd(o.qtd));
 const valorDeclarado = (o, c) => (c.me_seguro === '1' ? Math.max(1, +(o.unit_price * o.qtd).toFixed(2)) : 0);
 function precoUnit(qtd) {
   const t = db.prepare('SELECT * FROM price_tiers ORDER BY min_qty').all();
@@ -90,7 +93,7 @@ function precoUnit(qtd) {
 // Devolve os serviços disponíveis para um CEP e uma quantidade de placas (preço do Melhor Envio, já somando todas as caixas).
 async function cotarRaw(cepDest, qtd, valorUnit, opt = {}) {
   const rem = remetente(); if (rem.postal_code.length !== 8) throw Object.assign(new Error('Preencha o CEP do remetente em Melhor Envio > Configurar (ou em Declaração).'), { status: 400 });
-  const np = pacotesDe(qtd), pq = pacoteQtd(qtd), c = embalagem();
+  const np = opt.pacote ? 1 : pacotesDe(qtd), pq = opt.pacote || pacoteQtd(qtd), c = embalagem();
   const seguro = c.me_seguro === '1' ? Math.max(1, +(valorUnit * Math.ceil(qtd / np)).toFixed(2)) : 0;
   const j = await api('POST', '/shipment/calculate', {
     from: { postal_code: rem.postal_code }, to: { postal_code: cepDest },
@@ -111,8 +114,11 @@ async function cotarRaw(cepDest, qtd, valorUnit, opt = {}) {
 async function cotar(id) {
   const o = pedido(id); if (!o) throw Object.assign(new Error('Pedido não encontrado.'), { status: 404 });
   if (o.dest.postal_code.length !== 8) throw Object.assign(new Error('O pedido não tem CEP de entrega válido.'), { status: 400 });
-  const r = await cotarRaw(o.dest.postal_code, o.qtd, o.unit_price, { jt: true });
-  return { ...r, remetente_falta: faltaRemetente(remetente()), valor_cobrado: o.shipping_fee || 0, servico_pedido: o.me_servico_id || null, servico_pedido_nome: o.shipping_service || null };
+  const r = await cotarRaw(o.dest.postal_code, o.qtd, o.unit_price, { jt: true, pacote: o.vol ? pacote(o) : null });
+  const c = embalagem();
+  return { ...r, qtd: o.qtd, caixa_unica: o.vol || null, limite_caixa: parseInt(c.me_caixa, 10) || 100,
+    sugestao_caixa: { comp: num(c.me_comp), larg: num(c.me_larg), alt: Math.max(num(c.me_alt), Math.ceil(o.qtd * 0.4)), peso: +(num(c.me_peso_base) + num(c.me_peso_placa) * o.qtd).toFixed(2) },
+    remetente_falta: faltaRemetente(remetente()), valor_cobrado: o.shipping_fee || 0, servico_pedido: o.me_servico_id || null, servico_pedido_nome: o.shipping_service || null };
 }
 
 // ---------- frete no checkout (cliente / revendedor) ----------
@@ -188,7 +194,7 @@ async function comprar(id, servico, docDest, nomeServ, opts = {}) {
   const o = pedido(id); if (!o) throw Object.assign(new Error('Pedido não encontrado.'), { status: 404 });
   if (!['pago', 'em_producao'].includes(o.status)) throw Object.assign(new Error('Só dá para comprar etiqueta de pedidos pagos que ainda não foram enviados.'), { status: 409 });
   if (o.me_id) throw Object.assign(new Error('Este pedido já tem etiqueta comprada. Use "Atualizar rastreio" ou "Abrir etiqueta".'), { status: 409 });
-  if (pacotesDe(o.qtd) > 1) throw Object.assign(new Error(`Este pedido tem ${o.qtd} placas e precisa de ${pacotesDe(o.qtd)} caixas (limite de ${embalagem().me_caixa} placas por caixa). Compre as etiquetas no painel do Melhor Envio e informe o rastreio aqui.`), { status: 409 });
+  if (!o.vol && pacotesDe(o.qtd) > 1) throw Object.assign(new Error(`Este pedido tem ${o.qtd} placas e precisa de ${pacotesDe(o.qtd)} caixas (limite de ${embalagem().me_caixa} placas por caixa). Para mandar tudo junto, use "📦 Enviar tudo em 1 caixa" e informe as medidas da caixa.`), { status: 409 });
   servico = parseInt(servico, 10); if (!servico) throw Object.assign(new Error('Escolha o serviço de frete.'), { status: 400 });
   const rem = remetente(), falta = faltaRemetente(rem);
   if (falta.length) throw Object.assign(new Error('Complete os dados do remetente: ' + falta.join(', ') + '.'), { status: 400 });
@@ -333,6 +339,18 @@ router.put('/api/admin/orders/:id/documento', requireAdmin, (req, res) => {
   if (!r.changes) return res.status(404).json({ error: 'Pedido não encontrado.' });
   db.prepare('UPDATE resellers SET doc = COALESCE(NULLIF(doc, \'\'), ?) WHERE id = (SELECT reseller_id FROM orders WHERE id = ?)').run(d, Number(req.params.id));
   res.json({ ok: true });
+});
+router.put('/api/admin/orders/:id/melhor-envio/caixa', requireAdmin, (req, res) => {
+  const b = req.body || {}, id = Number(req.params.id), o = pedido(id);
+  if (!o) return res.status(404).json({ error: 'Pedido não encontrado.' });
+  if (o.me_id) return res.status(409).json({ error: 'Este pedido já tem etiqueta. Descarte a etiqueta antes de mudar a caixa.' });
+  if (b.limpar) { db.prepare('UPDATE orders SET me_volume = NULL WHERE id = ?').run(id); return res.json({ ok: true }); }
+  const v = { comp: num(b.comp), larg: num(b.larg), alt: num(b.alt), peso: num(b.peso) };
+  if (!(v.comp > 0 && v.larg > 0 && v.alt > 0 && v.peso > 0)) return res.status(400).json({ error: 'Preencha comprimento, largura, altura e peso da caixa.' });
+  if (v.comp > 100 || v.larg > 100 || v.alt > 100 || v.comp + v.larg + v.alt > 200) return res.status(400).json({ error: 'Caixa grande demais para os Correios (cada lado até 100 cm e a soma até 200 cm).' });
+  if (v.peso > 30) return res.status(400).json({ error: 'Peso acima de 30 kg não é aceito pelos Correios.' });
+  db.prepare('UPDATE orders SET me_volume = ? WHERE id = ?').run(JSON.stringify(v), id);
+  res.json({ ok: true, caixa: v });
 });
 router.post('/api/admin/orders/:id/melhor-envio/comprar', requireAdmin, async (req, res) => { try { res.json(await comprar(Number(req.params.id), (req.body || {}).servico, (req.body || {}).documento, (req.body || {}).nome, { agencia: (req.body || {}).agencia })); } catch (e) { erro(res, e); } });
 router.post('/api/admin/orders/:id/melhor-envio/concluir', requireAdmin, async (req, res) => {
